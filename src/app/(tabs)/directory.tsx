@@ -7,17 +7,30 @@ import {
   FlatList,
   TouchableOpacity,
   Linking,
+  ActivityIndicator,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
-import { Subject } from 'rxjs';
-import { debounceTime, distinctUntilChanged } from 'rxjs/operators';
+import { BehaviorSubject, combineLatest, of, Subject, Subscription } from 'rxjs';
+import {
+  debounceTime,
+  distinctUntilChanged,
+  filter,
+  map,
+  startWith,
+  switchMap,
+  catchError,
+  tap,
+} from 'rxjs/operators';
 
 import { useEmergencyStore } from '../../stores/emergencyStore';
 import { useLocationStore } from '../../stores/locationStore';
 import { calculateHaversineDistance, formatDistance, calculateEtaMinutes } from '../../utils/haversine';
 import { MedicalFacility } from '../../types/spatial';
+import { FacilityDataService } from '../../services/facilityDataService';
+import { FacilityRealtimeChange, RealtimeService } from '../../services/realtimeService';
+import { NetworkService } from '../../services/networkService';
 
 export default function DirectoryScreen() {
   const insets = useSafeAreaInsets();
@@ -27,55 +40,159 @@ export default function DirectoryScreen() {
   const currentLocation = useLocationStore((state) => state.currentLocation);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [searchResults, setSearchResults] = useState(facilities);
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean | null>(null);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
 
-  // RxJS Subject untuk Reaktif Search Pipeline (Architect's Check 3: clean up subscription)
   const searchSubject$ = useMemo(() => new Subject<string>(), []);
+  const facilitiesSubject$ = useMemo(
+    () => new BehaviorSubject<MedicalFacility[]>([]),
+    []
+  );
 
   useEffect(() => {
-    const subscription = searchSubject$
+    const subscription = combineLatest([
+      searchSubject$.pipe(
+        debounceTime(300),
+        map((query) => {
+          const normalizedQuery = query.trim().toLowerCase();
+          return normalizedQuery.length === 1 ? '' : normalizedQuery;
+        }),
+        distinctUntilChanged(),
+        // Pencarian hanya dijalankan untuk query kosong atau minimal dua karakter.
+        filter((query) => query.length === 0 || query.length >= 2),
+        startWith('')
+      ),
+      facilitiesSubject$,
+    ])
       .pipe(
-        debounceTime(300), // Debounce 300ms untuk mencegah lag/re-render berlebih
-        distinctUntilChanged()
+        switchMap(([query, currentFacilities]) => {
+          setIsSearching(true);
+          setSearchError(null);
+
+          return FacilityDataService.searchFacilities(query, currentFacilities).pipe(
+            // Catch di dalam switchMap menjaga stream pencarian tetap aktif setelah error.
+            catchError((error: unknown) => {
+              console.error('Gagal mencari fasilitas medis:', error);
+              setSearchError('Pencarian gagal. Silakan coba lagi.');
+              return of([]);
+            }),
+            tap((results) => {
+              setSearchResults(results);
+              setIsSearching(false);
+            })
+          );
+        })
       )
-      .subscribe((query) => {
-        setDebouncedQuery(query);
-      });
+      .subscribe();
 
     return () => {
-      // Zero Memory Leak: unsubscribe RxJS saat unmount
       subscription.unsubscribe();
+      searchSubject$.complete();
+      facilitiesSubject$.complete();
     };
-  }, [searchSubject$]);
+  }, [facilitiesSubject$, searchSubject$]);
+
+  useEffect(() => {
+    facilitiesSubject$.next(facilities);
+  }, [facilities, facilitiesSubject$]);
+
+  useEffect(() => {
+    let active = true;
+    let realtimeSubscription: Subscription | null = null;
+
+    const updateSnapshot = (snapshot: {
+      facilities: MedicalFacility[];
+      lastUpdatedAt: number | null;
+    }) => {
+      useEmergencyStore.getState().setFacilities(snapshot.facilities);
+      setLastUpdatedAt(snapshot.lastUpdatedAt);
+    };
+
+    const refreshFacilities = async () => {
+      try {
+        const snapshot = await FacilityDataService.fetchFacilities();
+        if (!active) return;
+        updateSnapshot(snapshot);
+        setDataError(null);
+      } catch (error) {
+        console.error('Gagal menyegarkan fasilitas dari Supabase:', error);
+        if (active) {
+          setDataError('Data daring tidak tersedia. Menampilkan data terakhir yang tersimpan.');
+        }
+      }
+    };
+
+    const applyRealtimeChange = (change: FacilityRealtimeChange) => {
+      if (change.type === 'connection-error') {
+        setDataError(change.message);
+        return;
+      }
+
+      const currentFacilities = useEmergencyStore.getState().facilities;
+      const nextFacilities =
+        change.type === 'delete'
+          ? currentFacilities.filter((facility) => facility.id !== change.facilityId)
+          : [
+              ...currentFacilities.filter((facility) => facility.id !== change.facility.id),
+              change.facility,
+            ];
+      useEmergencyStore.getState().setFacilities(nextFacilities);
+      const updatedAt = Date.now();
+      setLastUpdatedAt(updatedAt);
+      void FacilityDataService.cacheFacilities(nextFacilities, updatedAt);
+      setDataError(null);
+    };
+
+    const cacheReady = FacilityDataService.loadCachedSnapshot().then((snapshot) => {
+      if (active && snapshot) updateSnapshot(snapshot);
+      if (active) {
+        realtimeSubscription = RealtimeService.observeFacilityChanges().subscribe({
+          next: applyRealtimeChange,
+          error: (error: unknown) => {
+            console.error('Channel Supabase Realtime berhenti:', error);
+            setDataError('Pembaruan real-time tidak tersedia saat ini.');
+          },
+        });
+      }
+    });
+
+    const onlineSubscription = NetworkService.online$.subscribe({
+      next: (online) => {
+        setIsOnline(online);
+        if (online) void cacheReady.then(() => refreshFacilities());
+      },
+      error: (error: unknown) => {
+        console.error('Status jaringan tidak tersedia:', error);
+        setIsOnline(false);
+      },
+    });
+
+    return () => {
+      active = false;
+      realtimeSubscription?.unsubscribe();
+      onlineSubscription.unsubscribe();
+    };
+  }, []);
 
   const handleSearchChange = (text: string) => {
     setSearchQuery(text);
     searchSubject$.next(text);
   };
 
-  // Filter & Urutkan Fasilitas berdasarkan jarak terdekat (Haversine)
   const filteredFacilities = useMemo(() => {
     const coords = currentLocation || { latitude: -7.7956, longitude: 110.3695 };
-    const query = debouncedQuery.toLowerCase().trim();
 
-    return facilities
+    return searchResults
       .map((facility) => {
         const distanceKm = calculateHaversineDistance(coords, facility.coordinates);
-        return {
-          ...facility,
-          distanceKm,
-        };
-      })
-      .filter((fac) => {
-        if (!query) return true;
-        return (
-          fac.name.toLowerCase().includes(query) ||
-          fac.address.toLowerCase().includes(query) ||
-          fac.type.toLowerCase().includes(query)
-        );
+        return { ...facility, distanceKm };
       })
       .sort((a, b) => a.distanceKm - b.distanceKm);
-  }, [facilities, currentLocation, debouncedQuery]);
+  }, [searchResults, currentLocation]);
 
   const handleSelectAndNavigate = useCallback(
     (facility: MedicalFacility) => {
@@ -164,6 +281,20 @@ export default function DirectoryScreen() {
         </Text>
       </View>
 
+      {isOnline === false && (
+        <View style={styles.offlineBanner} accessibilityRole="alert">
+          <Ionicons name="cloud-offline-outline" size={16} color="#92400E" />
+          <View style={styles.offlineMessage}>
+            <Text style={styles.offlineTitle}>Koneksi terputus</Text>
+            <Text style={styles.offlineDetail}>
+              Menampilkan data tersimpan. {lastUpdatedAt
+                ? `Terakhir diperbarui ${new Date(lastUpdatedAt).toLocaleString()}.`
+                : 'Belum ada data tersinkron; menampilkan data lokal.'}
+            </Text>
+          </View>
+        </View>
+      )}
+
       {/* Reactive Search Bar (RxJS Debounced) */}
       <View style={styles.searchBar}>
         <Ionicons name="search" size={18} color="#64748B" />
@@ -181,6 +312,23 @@ export default function DirectoryScreen() {
           </TouchableOpacity>
         )}
       </View>
+
+      {searchError && (
+        <Text accessibilityRole="alert" style={styles.errorText}>
+          {searchError}
+        </Text>
+      )}
+      {dataError && (
+        <Text accessibilityRole="alert" style={styles.errorText}>
+          {dataError}
+        </Text>
+      )}
+      {isSearching && (
+        <View style={styles.loadingRow}>
+          <ActivityIndicator size="small" color="#0284C7" />
+          <Text style={styles.emptyText}>Memuat hasil pencarian...</Text>
+        </View>
+      )}
 
       <FlatList
         data={filteredFacilities}
@@ -370,6 +518,41 @@ const styles = StyleSheet.create({
   emptyText: {
     fontSize: 13,
     color: '#94A3B8',
+  },
+  errorText: {
+    color: '#B91C1C',
+    fontSize: 12,
+    marginBottom: 8,
+  },
+  loadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 8,
+  },
+  offlineBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: '#FEF3C7',
+    borderColor: '#FCD34D',
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 12,
+  },
+  offlineMessage: {
+    flex: 1,
+    gap: 2,
+  },
+  offlineTitle: {
+    color: '#92400E',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  offlineDetail: {
+    color: '#92400E',
+    fontSize: 11,
   },
 });
 

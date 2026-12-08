@@ -89,3 +89,28 @@ proyek/
 - **Itqan (Profesionalitas & Presisi):** Kepatuhan ketat terhadap aturan *16-Millisecond Mandate (60 FPS)*, verifikasi matematis rumus Haversine via *Automated Unit Testing*, dan jaminan *Zero Memory Leaks*.
 - **Amanah (Integritas Data):** Perlindungan data rekam medis sensitif pasien menggunakan enkripsi *hardware-backed SecureStore (KeyStore/Secure Enclave)*.
 
+---
+
+## Milestone 3 — Real-Time Data Pipeline & Background Task Processing
+
+### Arsitektur
+
+- Pencarian direktori memakai RxJS `debounceTime(300)`, `distinctUntilChanged`, `filter`, dan `switchMap`. Error ditangani di dalam `switchMap`, sedangkan subscription dibersihkan saat layar dilepas.
+- `FacilityDataService` mengambil dan menyimpan data fasilitas `hospital_facilities`; `RealtimeService` menerapkan perubahan INSERT/UPDATE/DELETE dari channel Supabase ke direktori.
+- `NetworkService` memantau koneksi dengan `expo-network`. Cache fasilitas disimpan ke FileSystem pada Android/iOS dan `localStorage` pada web; saat offline, direktori menampilkan data tersimpan beserta waktu pembaruan terakhir.
+- Paket baru: `@supabase/supabase-js` untuk query dan Realtime Supabase, serta `expo-network` (versi yang sesuai Expo SDK 58) untuk status koneksi lintas platform.
+
+### Setup Supabase
+
+1. Salin `.env.example` menjadi `.env`, lalu ganti placeholder:
+   - `EXPO_PUBLIC_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co`
+   - `EXPO_PUBLIC_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY`
+2. Di Supabase Dashboard → **SQL Editor**, jalankan [`docs/supabase-setup.sql`](./docs/supabase-setup.sql). Skrip membuat tabel `public.hospital_facilities`, mengisi data contoh, mengaktifkan Realtime, dan memberi role `anon` akses baca saja.
+3. Restart bundler dengan `npx expo start -c`. `.env` diabaikan Git; jangan masukkan kredensial service-role atau secret ke aplikasi.
+
+### Cara menguji
+
+1. **Pipeline pencarian:** buka Direktori Fasilitas, ketik cepat nama atau tipe fasilitas. Hasil hanya dicari setelah jeda 300 ms; query kosong menampilkan daftar default, dan query minimal dua karakter mencari data.
+2. **Realtime:** dengan aplikasi terbuka dan online, buka Table Editor → `hospital_facilities` di dashboard lalu ubah `emergency_beds_available`. Perubahan harus muncul di kartu fasilitas tanpa refresh manual. Uji INSERT, UPDATE, dan DELETE bila diperlukan.
+3. **Offline:** setelah data berhasil dimuat setidaknya sekali, aktifkan mode pesawat/matikan jaringan. Banner offline dan waktu pembaruan terakhir tampil, sementara daftar tetap memakai cache. Hidupkan jaringan kembali untuk menguji refresh otomatis dan koneksi ulang channel.
+
